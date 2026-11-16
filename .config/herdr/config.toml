@@ -70,8 +70,8 @@ zoom             = ["prefix+z", "prefix+plus"]   # tmux: bind + (tmux-zoom.sh)
 # prefix passes through tmux untouched, and tmux binds no bare arrows.
 focus_pane_left  = ["prefix+left", "ctrl+alt+left"]
 focus_pane_right = ["prefix+l", "prefix+right", "ctrl+alt+right"]
-focus_pane_up    = ["prefix+up", "alt+up", "ctrl+alt+up", "ctrl+up"]
-focus_pane_down  = ["prefix+j", "prefix+down", "alt+down", "ctrl+alt+down", "ctrl+down"]
+focus_pane_up    = ["prefix+up", "alt+up", "ctrl+alt+up"]
+focus_pane_down  = ["prefix+j", "prefix+down", "alt+down", "ctrl+alt+down"]
 
 # tmux: bind -n S-<arrow> move-pane -t '.{<dir>-of}'
 swap_pane_left  = "shift+left"
