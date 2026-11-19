@@ -136,14 +136,15 @@ HOW IT WORKS:
     2. git-submit triggers the post-submit hook after pushing
     3. post-submit hook calls git-pullrequest create to make the actual PR
     4. PR is created by the selected SCM backend
-    5. If branch has 'auto/' prefix, auto-merge is enabled
+    5. Newly created PRs from branches with 'auto/' prefix enable auto-merge
 
 NOTES:
     - Requires post-submit hook to be installed (script will check)
     - PR branches are under pr/<user>/auto/<tracking>/<name>
     - Named PRs (--name) create persistent branches
     - Unnamed PRs use temporary branch that gets cleaned up
-    - Auto-merge is enabled by default for auto/ branches
+    - Auto-merge is enabled on creation for auto/ branches
+    - Existing PRs keep their current auto-merge setting
 
 EOF
     exit 0
@@ -282,6 +283,7 @@ if [ "$MODE" = "create" ]; then
     PR_TO_BRANCH=
     PR_REVIEWERS=
     PR_DESCRIPTION=
+    PR_CREATED=false
     while [ "$#" -ge 1 ]; do
         if [ "$1" = "--reviewer" ]; then
             shift
@@ -334,10 +336,11 @@ if [ "$MODE" = "create" ]; then
                 exit 1
             fi
             GH_PR_URL=$(printf '%s\n' "$GH_CREATE_OUTPUT" | tail -1)
+            PR_CREATED=true
         fi
 
         echo "PullRequest: ${GH_PR_URL}"
-        if echo "${PR_FROM_BRANCH}" | grep -q "${PULL_REQUEST_PREFIX}/${PULL_REQUEST_AUTO_PREFIX}"; then
+        if [ "$PR_CREATED" = true ] && echo "${PR_FROM_BRANCH}" | grep -q "${PULL_REQUEST_PREFIX}/${PULL_REQUEST_AUTO_PREFIX}"; then
             if MERGE_METHOD=$(automerge_method); then
                 case "$MERGE_METHOD" in
                     MERGE|merge) GH_MERGE_FLAG="--merge" ;;
@@ -369,6 +372,7 @@ EOF
         PR=$(jq -r '.number' ${PR_DIR}/create.json)
         PR_NODE=""
         if [ "$PR" != "null" ]; then
+            PR_CREATED=true
             runcurl "/v3/repos/${PULL_REQUEST_GITHUB_OWNER}/${PULL_REQUEST_REPO}/pulls/${PR}" -H "Accept: application/vnd.github+json" -X GET >"${PR_DIR}/pr.json"
             #cat "${PR_DIR}/pr.json"
             PR_NODE=$(jq -r '.node_id' "${PR_DIR}/pr.json")
@@ -382,7 +386,7 @@ EOF
         fi
         if [ -n "$PR_NODE" ]; then
             echo "PullRequest: https://github.netflix.net/${PULL_REQUEST_GITHUB_OWNER}/${PULL_REQUEST_REPO}/pull/${PR} (${PR_NODE})"
-            if echo "${PR_FROM_BRANCH}" | grep -q "${PULL_REQUEST_PREFIX}/${PULL_REQUEST_AUTO_PREFIX}"; then
+            if [ "$PR_CREATED" = true ] && echo "${PR_FROM_BRANCH}" | grep -q "${PULL_REQUEST_PREFIX}/${PULL_REQUEST_AUTO_PREFIX}"; then
                 if MERGE_METHOD=$(automerge_method); then
                     AUTO_QUERY="{ \"query\": \"mutation {enablePullRequestAutoMerge(input: {pullRequestId: \\\"${PR_NODE}\\\", mergeMethod: ${MERGE_METHOD}}) {clientMutationId}}\" }"
                     runcurl "/graphql" -d "${AUTO_QUERY}" -H "Content-Type: application/json" -X POST >"${PR_DIR}/automerge.json"
