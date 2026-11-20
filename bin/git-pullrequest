@@ -194,9 +194,9 @@ fi
 if [ $MODE == "submit" ] && [ ! -f $(git rev-parse --git-path hooks)/post-submit ]; then
     HOOKS_DIR="$(realpath ${SCRIPT_DIR}/../.git_template/hooks/)"
     echo "post-submit hook not installed. Please run:"
-    echo "  ln -s ${HOOKS_DIR}/post-submit $(git rev-parse --git-path hooks)/post-submit"
-    echo " or even:"
-    echo "  ln -s ${HOOKS_DIR}/* $(git rev-parse --git-path hooks)/"
+    echo "  git config --global core.hooksPath $(realpath ${SCRIPT_DIR}/../.git_hooks)"
+    echo " or, for just this repository:"
+    echo "  ln -s ${HOOKS_DIR}/post-submit $(git rev-parse --path-format=absolute --git-path hooks)/post-submit"
     exit 2
 fi
 
