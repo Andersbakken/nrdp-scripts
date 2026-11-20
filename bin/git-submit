@@ -492,6 +492,9 @@ else
     fi
 
     AUTOSTASHED=0
+    # Only pop what we saved. The -a push-as-is path never saves, and popping
+    # anyway either fails (no saved operations) or pops a stale entry.
+    OPERATION_SAVED=
     RESET_HEAD=`git rev-parse HEAD`
     if [ "$SUBMIT_ALL" = "yes" ]; then
         # The whole branch, already based on the destination: push HEAD as-is.
@@ -591,7 +594,7 @@ else
         export GIT_SEQUENCE_EDITOR="$0"
         echo "$(printf "%s" "$SUBMIT_CHANGES_MODE" | cut -c1 | tr '[:lower:]' '[:upper:]')$(printf "%s" "$SUBMIT_CHANGES_MODE" | cut -c2-) ${SUBMIT_CHANGES} onto ${ONTO_SHA1}"
         #exit 0
-        [ -n "$OPERATION" ] && git operation save
+        [ -n "$OPERATION" ] && git operation save && OPERATION_SAVED=yes
         if ! git rebase --keep-empty -i --onto "${ONTO_SHA1}" "${COMMON_SHA1}"; then
             echo "Git failed"
             if [ "$ABORT_ON_FAILURE" = "yes" ]; then
@@ -600,7 +603,7 @@ else
                 git reset --hard "${RESET_HEAD}"
                 [ "$AUTOSTASHED" -gt 0 ] && git reset "HEAD~${AUTOSTASHED}"
             fi
-            [ -n "$OPERATION" ] && git operation pop
+            [ -n "$OPERATION_SAVED" ] && git operation pop
             exit 1
         fi
         if [ "$NO_RESET" = "yes" ]; then
@@ -645,6 +648,6 @@ else
         fi
     fi
     [ "$AUTOSTASHED" -gt 0 ] && git reset "HEAD~${AUTOSTASHED}"
-    [ -n "$OPERATION" ] && git operation pop
+    [ -n "$OPERATION_SAVED" ] && git operation pop
 fi
 exit 0
