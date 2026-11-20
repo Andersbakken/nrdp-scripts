@@ -79,7 +79,8 @@ function syncdir
             local AUTOSQUASH_BASE=
             [ -n "$tracking" ] && AUTOSQUASH_BASE=$(git merge-base HEAD "$tracking" 2>/dev/null)
             if [ -n "$AUTOSQUASH_BASE" ]; then
-                GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash --autostash "$AUTOSQUASH_BASE"
+                # Only squash fixups; keep merges rather than flattening them.
+                GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash --autostash --rebase-merges "$AUTOSQUASH_BASE"
             fi
         fi
     fi

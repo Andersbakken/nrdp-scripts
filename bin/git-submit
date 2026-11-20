@@ -595,7 +595,9 @@ else
         echo "$(printf "%s" "$SUBMIT_CHANGES_MODE" | cut -c1 | tr '[:lower:]' '[:upper:]')$(printf "%s" "$SUBMIT_CHANGES_MODE" | cut -c2-) ${SUBMIT_CHANGES} onto ${ONTO_SHA1}"
         #exit 0
         [ -n "$OPERATION" ] && git operation save && OPERATION_SAVED=yes
-        if ! git rebase --keep-empty -i --onto "${ONTO_SHA1}" "${COMMON_SHA1}"; then
+        # git-submit does its own merge checks (see --flatten-merges), and
+        # its todo editing needs a plain rebase whatever rebase.rebaseMerges says.
+        if ! git rebase --no-verify --no-rebase-merges --keep-empty -i --onto "${ONTO_SHA1}" "${COMMON_SHA1}"; then
             echo "Git failed"
             if [ "$ABORT_ON_FAILURE" = "yes" ]; then
                 echo "Aborting rebase..."
@@ -644,7 +646,7 @@ else
             export SUBMIT_CHANGES="$CHANGES"
             export SUBMIT_CHANGES_MODE="delete"
             echo "Delete ${SUBMIT_CHANGES} from ${COMMON_SHA1}"
-            git rebase -i "${COMMON_SHA1}" >/dev/null
+            git rebase --no-verify --no-rebase-merges -i "${COMMON_SHA1}" >/dev/null
         fi
     fi
     [ "$AUTOSTASHED" -gt 0 ] && git reset "HEAD~${AUTOSTASHED}"
