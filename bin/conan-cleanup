@@ -1,0 +1,810 @@
+#!/usr/bin/env node
+
+// conan-cleanup - prune every conan 2 cache entry that isn't referenced by
+// anything under the given directories (build trees, source trees, ...).
+//
+// A cache entry counts as "used" if some file (or symlink) under one of the
+// given paths contains an absolute path into the conan storage folder, e.g.
+// ~/.conan2/p/zlib-d0b0c2a709999/p/include. That's what conan's generators
+// (CMakeDeps, CMakeToolchain, VirtualBuildEnv, ...) write into build trees.
+// The storage folder name is mapped back to a reference via the cache's
+// sqlite database and everything else is removed with `conan remove --list`.
+
+const fs = require("fs");
+const fsp = fs.promises;
+const os = require("os");
+const path = require("path");
+const readline = require("readline/promises");
+const { spawnSync } = require("child_process");
+
+const CHUNK_SIZE = 1024 * 1024;
+const OVERLAP = 4096;
+
+function usage(log)
+{
+    log(`Usage: conan-cleanup [options] <path> [<path> ...]
+
+Scans everything under the given paths for references into the conan cache,
+lists every recipe/binary that is NOT referenced, asks, and removes them.
+
+Options:
+  -h, --help                  Show this help
+  -n, --dry-run               Show what would be removed, don't remove anything
+  -y, --yes                   Don't ask for confirmation
+  -v, --verbose               More output (which file references what, skipped files, ...)
+  -c, --conan <exe>           Conan executable (default: $CONAN or "conan")
+  -H, --conan-home <dir>      Conan home (default: $CONAN_HOME or \`conan config home\`)
+      --conan-path <dir>      Alias for --conan-home
+      --storage-path <dir>    Conan storage folder (default: core.cache:storage_path or <conan-home>/p)
+  -k, --keep <pattern>        Always keep references matching glob <pattern>, e.g.
+                              "llvm-netflix/*" or "cmake/3.*". Can be repeated
+      --keep-recent <dur>     Keep anything conan used within <dur> (e.g. 12h, 7d, 2w)
+      --keep-recipes          Only remove binaries, never recipes
+      --prune-bare-recipes    Also remove unreferenced recipes that have no binaries
+                              (python_requires etc). By default these are kept
+  -q, --quick                 Only scan files conan/cmake typically generate
+                              (*.cmake, conan*.sh, CMakeCache.txt, *.ninja, *.json, ...)
+      --binaries              Also scan binary files (e.g. for RPATHs)
+      --max-file-size <size>  Skip files bigger than <size> (e.g. 512M, 2G). Default: 1G, 0 = no limit
+      --exclude <name>        Don't descend into directories named <name>. Can be repeated
+                              (.git, .hg and .svn are always excluded)
+  -j, --jobs <n>              Number of files to scan in parallel (default: 32)
+      --show-kept             Also list what is being kept and why
+      --no-size               Don't calculate disk usage
+      --list-file <file>      Write the conan package list (json) of things to remove to <file>
+      --allow-empty           Proceed even if nothing referenced the cache (would remove everything)`);
+}
+
+function fatal(...args)
+{
+    console.error("conan-cleanup:", ...args);
+    process.exit(1);
+}
+
+function expandHome(p)
+{
+    if (p === "~")
+        return os.homedir();
+    if (p.startsWith("~/"))
+        return path.join(os.homedir(), p.substring(2));
+    return p;
+}
+
+function parseSize(str)
+{
+    const m = /^(\d+(?:\.\d+)?)\s*([kmgt]?)b?$/i.exec(str);
+    if (!m)
+        fatal(`Invalid size "${str}"`);
+    const mult = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 }[m[2].toLowerCase()];
+    return Math.round(parseFloat(m[1]) * mult);
+}
+
+function parseDuration(str)
+{
+    const m = /^(\d+(?:\.\d+)?)\s*([smhdw])$/i.exec(str);
+    if (!m)
+        fatal(`Invalid duration "${str}", use something like 30m, 12h, 7d or 2w`);
+    const mult = { s: 1, m: 60, h: 3600, d: 86400, w: 7 * 86400 }[m[2].toLowerCase()];
+    return parseFloat(m[1]) * mult;
+}
+
+function formatSize(bytes)
+{
+    if (bytes === undefined)
+        return "";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let idx = 0;
+    while (bytes >= 1024 && idx < units.length - 1) {
+        bytes /= 1024;
+        ++idx;
+    }
+    return `${bytes.toFixed(idx ? 1 : 0)} ${units[idx]}`;
+}
+
+function formatDate(seconds)
+{
+    if (!seconds)
+        return "never";
+    return new Date(seconds * 1000).toISOString().substring(0, 10);
+}
+
+function globToRegex(glob)
+{
+    const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+    return new RegExp(`^${escaped}$`);
+}
+
+function escapeRegex(str)
+{
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parseArgs(argv)
+{
+    const opts = {
+        paths: [],
+        dryRun: false,
+        yes: false,
+        verbose: false,
+        conan: process.env.CONAN || "conan",
+        conanHome: undefined,
+        storagePath: undefined,
+        keep: [],
+        keepRecent: undefined,
+        keepRecipes: false,
+        pruneBareRecipes: false,
+        quick: false,
+        binaries: false,
+        maxFileSize: 1024 ** 3,
+        exclude: new Set([".git", ".hg", ".svn"]),
+        jobs: 32,
+        showKept: false,
+        size: true,
+        listFile: undefined,
+        allowEmpty: false
+    };
+
+    let noMoreOptions = false;
+    for (let idx = 0; idx < argv.length; ++idx) {
+        let arg = argv[idx];
+        if (noMoreOptions || !arg.startsWith("-") || arg === "-") {
+            opts.paths.push(arg);
+            continue;
+        }
+        if (arg === "--") {
+            noMoreOptions = true;
+            continue;
+        }
+
+        let inlineValue;
+        const eq = arg.indexOf("=");
+        if (arg.startsWith("--") && eq !== -1) {
+            inlineValue = arg.substring(eq + 1);
+            arg = arg.substring(0, eq);
+        }
+        const value = () => {
+            if (inlineValue !== undefined)
+                return inlineValue;
+            if (idx + 1 >= argv.length)
+                fatal(`${arg} requires an argument`);
+            return argv[++idx];
+        };
+
+        switch (arg) {
+        case "-h":
+        case "--help":
+            usage(console.log.bind(console));
+            process.exit(0);
+            break;
+        case "-n":
+        case "--dry-run":
+            opts.dryRun = true;
+            break;
+        case "-y":
+        case "--yes":
+            opts.yes = true;
+            break;
+        case "-v":
+        case "--verbose":
+            opts.verbose = true;
+            break;
+        case "-c":
+        case "--conan":
+            opts.conan = expandHome(value());
+            break;
+        case "-H":
+        case "--conan-home":
+        case "--conan-path":
+            opts.conanHome = path.resolve(expandHome(value()));
+            break;
+        case "--storage-path":
+            opts.storagePath = path.resolve(expandHome(value()));
+            break;
+        case "-k":
+        case "--keep":
+            opts.keep.push(globToRegex(value()));
+            break;
+        case "--keep-recent":
+            opts.keepRecent = parseDuration(value());
+            break;
+        case "--keep-recipes":
+            opts.keepRecipes = true;
+            break;
+        case "--prune-bare-recipes":
+            opts.pruneBareRecipes = true;
+            break;
+        case "-q":
+        case "--quick":
+            opts.quick = true;
+            break;
+        case "--binaries":
+            opts.binaries = true;
+            break;
+        case "--max-file-size":
+            opts.maxFileSize = parseSize(value());
+            break;
+        case "--exclude":
+            opts.exclude.add(value());
+            break;
+        case "-j":
+        case "--jobs":
+            opts.jobs = parseInt(value());
+            if (!(opts.jobs > 0))
+                fatal("Invalid --jobs value");
+            break;
+        case "--show-kept":
+            opts.showKept = true;
+            break;
+        case "--no-size":
+            opts.size = false;
+            break;
+        case "--list-file":
+            opts.listFile = path.resolve(expandHome(value()));
+            break;
+        case "--allow-empty":
+            opts.allowEmpty = true;
+            break;
+        default:
+            usage(console.error.bind(console));
+            fatal(`Unknown option "${arg}"`);
+        }
+    }
+    return opts;
+}
+
+function resolveConanHome(opts)
+{
+    if (opts.conanHome)
+        return opts.conanHome;
+    if (process.env.CONAN_HOME)
+        return path.resolve(expandHome(process.env.CONAN_HOME));
+    const res = spawnSync(opts.conan, ["config", "home"], { encoding: "utf8" });
+    if (res.error)
+        fatal(`Failed to run "${opts.conan}": ${res.error.message}`);
+    const home = (res.stdout || "").trim().split("\n").pop();
+    if (res.status === 0 && home)
+        return home;
+    return path.join(os.homedir(), ".conan2");
+}
+
+function resolveStoragePath(opts, conanHome)
+{
+    if (opts.storagePath)
+        return opts.storagePath;
+    try {
+        const conf = fs.readFileSync(path.join(conanHome, "global.conf"), "utf8");
+        const m = /^\s*core\.cache:storage_path\s*=\s*(.+?)\s*$/m.exec(conf);
+        if (m)
+            return path.resolve(conanHome, expandHome(m[1]));
+    } catch (err) {
+    }
+    return path.join(conanHome, "p");
+}
+
+function loadDatabase(dbFile)
+{
+    let sqlite;
+    const origEmitWarning = process.emitWarning;
+    process.emitWarning = (warning, ...rest) => {
+        if (!String(warning).includes("SQLite"))
+            origEmitWarning.call(process, warning, ...rest);
+    };
+    try {
+        sqlite = require("node:sqlite");
+    } catch (err) {
+    } finally {
+        process.emitWarning = origEmitWarning;
+    }
+
+    if (sqlite) {
+        const db = new sqlite.DatabaseSync(dbFile, { readOnly: true });
+        try {
+            return {
+                recipes: db.prepare("SELECT reference, rrev, path, timestamp, lru FROM recipes").all(),
+                packages: db.prepare("SELECT reference, rrev, pkgid, prev, path, timestamp, lru FROM packages").all()
+            };
+        } finally {
+            db.close();
+        }
+    }
+
+    // Older node without node:sqlite, let python do it
+    const script = `
+import json, sqlite3, sys
+db = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+db.row_factory = sqlite3.Row
+print(json.dumps({
+    "recipes": [dict(r) for r in db.execute("SELECT reference, rrev, path, timestamp, lru FROM recipes")],
+    "packages": [dict(r) for r in db.execute("SELECT reference, rrev, pkgid, prev, path, timestamp, lru FROM packages")],
+}))`;
+    const res = spawnSync("python3", ["-c", script, dbFile], { encoding: "utf8", maxBuffer: 1024 * 1024 * 1024 });
+    if (res.error || res.status !== 0)
+        fatal(`Failed to read ${dbFile} (node:sqlite unavailable and python3 failed): ${res.error ? res.error.message : res.stderr}`);
+    return JSON.parse(res.stdout);
+}
+
+function recipeKey(entry)
+{
+    return `${entry.reference}#${entry.rrev}`;
+}
+
+function packageKey(entry)
+{
+    return `${entry.reference}#${entry.rrev}:${entry.pkgid}#${entry.prev}`;
+}
+
+async function runQueue(initial, concurrency, worker)
+{
+    const queue = initial.slice();
+    let head = 0;
+    let active = 0;
+    return new Promise((resolve, reject) => {
+        let failed = false;
+        const push = item => queue.push(item);
+        const next = () => {
+            if (failed)
+                return;
+            if (head === queue.length && !active) {
+                resolve();
+                return;
+            }
+            while (active < concurrency && head < queue.length) {
+                const item = queue[head++];
+                ++active;
+                worker(item, push).then(() => {
+                    --active;
+                    next();
+                }, err => {
+                    failed = true;
+                    reject(err);
+                });
+            }
+            if (head > 65536) {
+                queue.splice(0, head);
+                head = 0;
+            }
+        };
+        next();
+    });
+}
+
+const quickFileRegex = /(\.cmake|\.ninja|\.sh|\.bat|\.ps1|\.json|\.lock|\.pc|\.txt|\.ya?ml|\.env)$|^Makefile$/;
+
+class Scanner
+{
+    constructor(opts, storagePaths, lookup)
+    {
+        this.opts = opts;
+        this.lookup = lookup;
+        this.found = new Map(); // storage folder name -> first file referencing it
+        this.unknown = new Map(); // storage folder names not in the database
+        this.filesScanned = 0;
+        this.bytesScanned = 0;
+        this.skipDirs = new Set(storagePaths);
+
+        const prefixes = storagePaths.map(p => p.endsWith("/") ? p : p + "/");
+        this.needles = prefixes.map(p => Buffer.from(p, "utf8"));
+        // Scanned data is decoded as latin1 so byte offsets stay intact
+        const alternatives = prefixes.map(p => escapeRegex(Buffer.from(p, "utf8").toString("latin1"))).join("|");
+        this.regex = new RegExp(`(?:${alternatives})((?:b/)?[A-Za-z0-9_.+-]+)`, "g");
+        this.stringPrefixes = prefixes;
+    }
+
+    record(name, file)
+    {
+        if (this.lookup.has(name)) {
+            if (!this.found.has(name)) {
+                this.found.set(name, file);
+                if (this.opts.verbose)
+                    console.log(`  ${name} <- ${file}`);
+            }
+        } else if (!this.unknown.has(name)) {
+            this.unknown.set(name, file);
+        }
+    }
+
+    scanString(str, file)
+    {
+        this.regex.lastIndex = 0;
+        let m;
+        while ((m = this.regex.exec(str)))
+            this.record(m[1], file);
+    }
+
+    async scanFile(file, size)
+    {
+        if (!size)
+            return;
+        if (this.opts.quick && !quickFileRegex.test(path.basename(file)))
+            return;
+        if (this.opts.maxFileSize && size > this.opts.maxFileSize) {
+            if (this.opts.verbose)
+                console.log(`  Skipping ${file} (${formatSize(size)})`);
+            return;
+        }
+
+        let fh;
+        try {
+            fh = await fsp.open(file, "r");
+        } catch (err) {
+            if (this.opts.verbose)
+                console.log(`  Can't open ${file}: ${err.message}`);
+            return;
+        }
+        try {
+            ++this.filesScanned;
+            const buf = Buffer.allocUnsafe(Math.min(size, CHUNK_SIZE));
+            let pos = 0;
+            let tail;
+            for (;;) {
+                const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+                if (!bytesRead)
+                    break;
+                const chunk = buf.subarray(0, bytesRead);
+                if (!pos && !this.opts.binaries && chunk.subarray(0, 8192).includes(0))
+                    return;
+                pos += bytesRead;
+                this.bytesScanned += bytesRead;
+                const data = tail ? Buffer.concat([tail, chunk]) : chunk;
+                if (this.needles.some(needle => data.includes(needle)))
+                    this.scanString(data.toString("latin1"), file);
+                tail = Buffer.from(data.subarray(Math.max(0, data.length - OVERLAP)));
+            }
+        } catch (err) {
+            if (this.opts.verbose)
+                console.log(`  Failed to read ${file}: ${err.message}`);
+        } finally {
+            await fh.close();
+        }
+    }
+
+    async scanLink(link)
+    {
+        try {
+            const target = path.resolve(path.dirname(link), await fsp.readlink(link));
+            if (this.stringPrefixes.some(p => target.startsWith(p)))
+                this.scanString(Buffer.from(target, "utf8").toString("latin1"), link);
+        } catch (err) {
+        }
+    }
+
+    async scanDir(dir, push)
+    {
+        let handle;
+        try {
+            handle = await fsp.opendir(dir);
+        } catch (err) {
+            if (this.opts.verbose)
+                console.log(`  Can't open ${dir}: ${err.message}`);
+            return;
+        }
+        for await (const entry of handle) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                if (!this.opts.exclude.has(entry.name) && !this.skipDirs.has(full))
+                    push({ type: "dir", path: full });
+            } else if (entry.isSymbolicLink()) {
+                push({ type: "link", path: full });
+            } else if (entry.isFile()) {
+                push({ type: "file", path: full });
+            }
+        }
+    }
+
+    async scan(roots)
+    {
+        await runQueue(roots, this.opts.jobs, async (item, push) => {
+            switch (item.type) {
+            case "dir":
+                await this.scanDir(item.path, push);
+                break;
+            case "link":
+                await this.scanLink(item.path);
+                break;
+            case "file": {
+                let st;
+                try {
+                    st = await fsp.stat(item.path);
+                } catch (err) {
+                    return;
+                }
+                await this.scanFile(item.path, st.size);
+                break;
+            }
+            }
+        });
+    }
+}
+
+function diskUsage(dirs)
+{
+    const sizes = new Map();
+    const existing = dirs.filter(dir => fs.existsSync(dir));
+    for (let idx = 0; idx < existing.length; idx += 100) {
+        const res = spawnSync("du", ["-sk", ...existing.slice(idx, idx + 100)], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+        if (res.error)
+            return undefined;
+        for (const line of (res.stdout || "").split("\n")) {
+            const m = /^(\d+)\s+(.*)$/.exec(line);
+            if (m)
+                sizes.set(m[2], parseInt(m[1]) * 1024);
+        }
+    }
+    return sizes;
+}
+
+async function confirm(question)
+{
+    if (!process.stdin.isTTY)
+        fatal("stdin is not a terminal, use --yes to remove without confirmation");
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+        const answer = await rl.question(question);
+        return /^y(es)?$/i.test(answer.trim());
+    } finally {
+        rl.close();
+    }
+}
+
+async function main()
+{
+    const opts = parseArgs(process.argv.slice(2));
+    if (!opts.paths.length) {
+        usage(console.error.bind(console));
+        fatal("No paths specified");
+    }
+
+    const roots = [];
+    for (const p of opts.paths) {
+        const abs = path.resolve(expandHome(p));
+        let st;
+        try {
+            st = fs.statSync(abs);
+        } catch (err) {
+            fatal(`Can't access ${p}: ${err.message}`);
+        }
+        roots.push({ type: st.isDirectory() ? "dir" : "file", path: abs });
+    }
+
+    const conanHome = resolveConanHome(opts);
+    const storagePath = resolveStoragePath(opts, conanHome);
+    const dbFile = path.join(storagePath, "cache.sqlite3");
+    if (!fs.existsSync(dbFile))
+        fatal(`No conan cache database at ${dbFile}, wrong --conan-home/--storage-path?`);
+
+    console.log(`Conan home:    ${conanHome}`);
+    console.log(`Storage path:  ${storagePath}`);
+
+    const db = loadDatabase(dbFile);
+    const recipes = new Map();
+    const lookup = new Map(); // storage folder name -> { kind, entry }
+    for (const recipe of db.recipes) {
+        recipe.packages = [];
+        recipes.set(recipeKey(recipe), recipe);
+        lookup.set(recipe.path, { kind: "recipe", entry: recipe });
+    }
+    for (const pkg of db.packages) {
+        let recipe = recipes.get(recipeKey(pkg));
+        if (!recipe) {
+            // Shouldn't happen, but don't lose the package if the recipe row is missing
+            recipe = { reference: pkg.reference, rrev: pkg.rrev, path: undefined, timestamp: 0, lru: 0, packages: [], missing: true };
+            recipes.set(recipeKey(recipe), recipe);
+        }
+        pkg.recipe = recipe;
+        recipe.packages.push(pkg);
+        lookup.set(pkg.path, { kind: "package", entry: pkg });
+    }
+    console.log(`Cache:         ${db.recipes.length} recipe revisions, ${db.packages.length} binaries`);
+
+    const storagePaths = [storagePath];
+    try {
+        const real = fs.realpathSync(storagePath);
+        if (real !== storagePath)
+            storagePaths.push(real);
+    } catch (err) {
+    }
+
+    console.log(`Scanning ${roots.map(r => r.path).join(", ")}${opts.quick ? " (quick)" : ""}...`);
+    const start = Date.now();
+    const scanner = new Scanner(opts, storagePaths, lookup);
+    await scanner.scan(roots);
+    console.log(`Scanned ${scanner.filesScanned} files (${formatSize(scanner.bytesScanned)}) in ${((Date.now() - start) / 1000).toFixed(1)}s, `
+                + `found references to ${scanner.found.size} cache entries`);
+    if (scanner.unknown.size) {
+        console.log(`Ignoring ${scanner.unknown.size} referenced storage folders that are not in the cache database${opts.verbose ? ":" : ""}`);
+        if (opts.verbose) {
+            for (const [name, file] of scanner.unknown)
+                console.log(`  ${name} <- ${file}`);
+        }
+    }
+
+    if (!scanner.found.size && !opts.allowEmpty)
+        fatal("Nothing under the given paths references the conan cache. Refusing to remove everything (use --allow-empty to override)");
+
+    // Figure out what to keep
+    const keptRecipes = new Map(); // key -> reason
+    const keptPackages = new Map(); // key -> reason
+    for (const [name, file] of scanner.found) {
+        const { kind, entry } = lookup.get(name);
+        if (kind === "package") {
+            keptPackages.set(packageKey(entry), `referenced by ${file}`);
+            if (!keptRecipes.has(recipeKey(entry)))
+                keptRecipes.set(recipeKey(entry), `binary ${entry.pkgid} referenced by ${file}`);
+        } else {
+            keptRecipes.set(recipeKey(entry), `referenced by ${file}`);
+        }
+    }
+
+    const cutoff = opts.keepRecent !== undefined ? Date.now() / 1000 - opts.keepRecent : undefined;
+    const matchesKeep = recipe => opts.keep.some(re => re.test(recipe.reference) || re.test(recipeKey(recipe)));
+
+    for (const [key, recipe] of recipes) {
+        const keepAll = matchesKeep(recipe);
+        for (const pkg of recipe.packages) {
+            const pkey = packageKey(pkg);
+            if (keptPackages.has(pkey))
+                continue;
+            if (keepAll) {
+                keptPackages.set(pkey, "matches --keep");
+            } else if (cutoff !== undefined && pkg.lru >= cutoff) {
+                keptPackages.set(pkey, `used recently (${formatDate(pkg.lru)})`);
+            }
+        }
+        if (keptRecipes.has(key))
+            continue;
+        if (keepAll) {
+            keptRecipes.set(key, "matches --keep");
+        } else if (recipe.packages.some(pkg => keptPackages.has(packageKey(pkg)))) {
+            keptRecipes.set(key, "has kept binaries");
+        } else if (opts.keepRecipes) {
+            keptRecipes.set(key, "--keep-recipes");
+        } else if (!recipe.packages.length && !opts.pruneBareRecipes) {
+            keptRecipes.set(key, "has no binaries, use --prune-bare-recipes to remove");
+        } else if (cutoff !== undefined && recipe.lru >= cutoff) {
+            keptRecipes.set(key, `used recently (${formatDate(recipe.lru)})`);
+        }
+    }
+
+    // Everything else goes
+    const removeRecipes = [];
+    const removePackages = [];
+    for (const [key, recipe] of recipes) {
+        if (!keptRecipes.has(key) && !recipe.missing) {
+            removeRecipes.push(recipe);
+        } else {
+            for (const pkg of recipe.packages) {
+                if (!keptPackages.has(packageKey(pkg)))
+                    removePackages.push(pkg);
+            }
+        }
+    }
+
+    let sizes;
+    if (opts.size && (removeRecipes.length || removePackages.length)) {
+        const dirs = [];
+        for (const recipe of removeRecipes) {
+            dirs.push(path.join(storagePath, recipe.path));
+            for (const pkg of recipe.packages)
+                dirs.push(path.join(storagePath, pkg.path));
+        }
+        for (const pkg of removePackages)
+            dirs.push(path.join(storagePath, pkg.path));
+        sizes = diskUsage(dirs);
+    }
+    const sizeOf = entry => sizes ? sizes.get(path.join(storagePath, entry.path)) || 0 : undefined;
+
+    const byRef = (a, b) => a.reference.localeCompare(b.reference) || a.timestamp - b.timestamp;
+
+    if (opts.showKept) {
+        console.log(`\nKeeping ${keptRecipes.size} recipe revisions and ${keptPackages.size} binaries:`);
+        for (const recipe of Array.from(recipes.values()).sort(byRef)) {
+            const reason = keptRecipes.get(recipeKey(recipe));
+            if (reason === undefined)
+                continue;
+            console.log(`  ${recipeKey(recipe)}  (${reason})`);
+            for (const pkg of recipe.packages) {
+                const pkgReason = keptPackages.get(packageKey(pkg));
+                if (pkgReason !== undefined)
+                    console.log(`      :${pkg.pkgid}#${pkg.prev}  (${pkgReason})`);
+            }
+        }
+    }
+
+    if (!removeRecipes.length && !removePackages.length) {
+        console.log("\nNothing to remove");
+        return;
+    }
+
+    // Group output by recipe revision
+    const groups = new Map();
+    let total = 0;
+    for (const recipe of removeRecipes) {
+        let size = sizeOf(recipe);
+        for (const pkg of recipe.packages)
+            size = size === undefined ? undefined : size + sizeOf(pkg);
+        total += size || 0;
+        groups.set(recipeKey(recipe), { recipe, whole: true, size, packages: recipe.packages });
+    }
+    for (const pkg of removePackages) {
+        const key = recipeKey(pkg);
+        let group = groups.get(key);
+        if (!group) {
+            group = { recipe: pkg.recipe, whole: false, size: sizes ? 0 : undefined, packages: [] };
+            groups.set(key, group);
+        }
+        group.packages.push(pkg);
+        if (sizes) {
+            group.size += sizeOf(pkg);
+            total += sizeOf(pkg);
+        }
+    }
+
+    const binaryCount = removeRecipes.reduce((n, r) => n + r.packages.length, 0) + removePackages.length;
+    const summary = `${removeRecipes.length} recipe revisions and ${binaryCount} binaries${sizes ? ` (${formatSize(total)})` : ""}`;
+    console.log(`\nWill remove ${summary}:`);
+    const sizeColumn = size => sizes ? formatSize(size).padStart(10) + "  " : "";
+    for (const group of Array.from(groups.values()).sort((a, b) => byRef(a.recipe, b.recipe))) {
+        const what = group.whole ? `recipe + ${group.packages.length} binaries` : `${group.packages.length} of ${group.recipe.packages.length} binaries`;
+        console.log(`${sizeColumn(group.size)}${recipeKey(group.recipe)}  (${what}, last used ${formatDate(group.recipe.lru)})`);
+        if (!group.whole || opts.verbose) {
+            for (const pkg of group.packages)
+                console.log(`${sizeColumn(sizeOf(pkg))}    :${pkg.pkgid}#${pkg.prev}  (last used ${formatDate(pkg.lru)})`);
+        }
+    }
+
+    // Build a conan package list. A recipe revision without "packages" removes
+    // the recipe and all its binaries, with "packages" it only removes those.
+    const list = {};
+    for (const group of groups.values()) {
+        const { recipe } = group;
+        const ref = (list[recipe.reference] = list[recipe.reference] || { revisions: {} });
+        const rev = { timestamp: recipe.timestamp };
+        if (!group.whole) {
+            rev.packages = {};
+            for (const pkg of group.packages) {
+                const pkgEntry = (rev.packages[pkg.pkgid] = rev.packages[pkg.pkgid] || { revisions: {} });
+                pkgEntry.revisions[pkg.prev] = { timestamp: pkg.timestamp };
+            }
+        }
+        ref.revisions[recipe.rrev] = rev;
+    }
+    const packageList = { "Local Cache": list };
+
+    if (opts.listFile) {
+        fs.writeFileSync(opts.listFile, JSON.stringify(packageList, null, 4) + "\n");
+        console.log(`Wrote package list to ${opts.listFile}`);
+    }
+
+    if (opts.dryRun) {
+        console.log("\nDry run, not removing anything");
+        return;
+    }
+
+    if (!opts.yes && !(await confirm(`\nRemove ${summary}? [y/N] `))) {
+        console.log("Aborted");
+        return;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conan-cleanup-"));
+    const listFile = path.join(tmpDir, "pkglist.json");
+    try {
+        fs.writeFileSync(listFile, JSON.stringify(packageList));
+        const env = Object.assign({}, process.env, { CONAN_HOME: conanHome });
+        const args = ["remove", "--list", listFile, "-c"];
+        if (opts.verbose)
+            console.log(`Running: ${opts.conan} ${args.join(" ")}`);
+        const res = spawnSync(opts.conan, args, { stdio: ["ignore", opts.verbose ? "inherit" : "ignore", "inherit"], env });
+        if (res.error)
+            fatal(`Failed to run "${opts.conan}": ${res.error.message}`);
+        if (res.status !== 0)
+            fatal(`conan remove failed with exit code ${res.status}`);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    console.log(`Removed ${summary}`);
+}
+
+main().catch(err => {
+    console.error(err);
+    process.exit(1);
+});
