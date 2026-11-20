@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+#
+# Refuse rebases that would flatten merge commits.
+#
+# Without --rebase-merges, git rebase drops merge commits and linearizes the
+# merged history. That is rarely intended (e.g. after merging master into a
+# release branch), and git pull with pull.rebase=true / branch.<name>.rebase=true
+# does it silently, even when upstream hasn't moved.
+#
+# The rebase is allowed when:
+#   - it keeps merges: git rebase -r/--rebase-merges, rebase.rebaseMerges, or
+#     git pull --rebase=merges (pull.rebase / branch.<name>.rebase = merges)
+#   - the only merges are sync merges, i.e. merges that just bring in commits
+#     already in upstream (e.g. from a git pull without rebase)
+#   - GIT_FLATTEN_MERGES=1 or rebase.flattenMerges=true is set
+#   - git rebase --no-verify is used (which skips this hook)
+#
+# $1: upstream the series was forked from, $2: branch being rebased (empty
+# for the current branch).
+
+UPSTREAM="$1"
+BRANCH="${2:-HEAD}"
+
+[ -n "$GIT_FLATTEN_MERGES" ] && [ "$GIT_FLATTEN_MERGES" != "0" ] && exit 0
+[ "$(git config --type=bool rebase.flattenMerges 2>/dev/null)" = "true" ] && exit 0
+
+# The command line of the git rebase running this hook, one argument per line.
+# GIT_HOOK_PARENT_PID is set by the .git_hooks dispatcher.
+rebase_args() {
+    local pid="${GIT_HOOK_PARENT_PID:-$PPID}"
+    if [ -r "/proc/$pid/cmdline" ]; then
+        tr '\0' '\n' <"/proc/$pid/cmdline"
+    else
+        ps -o args= -p "$pid" | tr ' ' '\n'
+    fi
+}
+
+keeps_merges() {
+    local keep= arg
+    case "$(git config rebase.rebaseMerges 2>/dev/null)" in
+        ""|false|no|off|0) ;;
+        *) keep=yes ;;
+    esac
+    while read -r arg; do
+        case "$arg" in
+            --rebase-merges|--rebase-merges=*) keep=yes ;;
+            --no-rebase-merges) keep= ;;
+            --) break ;;
+            --*) ;;
+            *)
+                # Bundled boolean short options, e.g. -r or -ir.
+                if [[ "$arg" =~ ^-[iqvnfmr]+$ ]] && [[ "$arg" == *r* ]]; then
+                    keep=yes
+                fi
+                ;;
+        esac
+    done < <(rebase_args)
+    [ -n "$keep" ]
+}
+
+# Merges in the rebased range that carry history of their own. Sync merges
+# are left out since flattening them loses nothing.
+real_merges() {
+    local range="$BRANCH" merge parent real
+    [ -n "$UPSTREAM" ] && range="${UPSTREAM}..${BRANCH}"
+    for merge in $(git rev-list --merges "$range" 2>/dev/null); do
+        real=
+        for parent in $(git rev-parse "${merge}^@" | tail -n +2); do
+            if [ -z "$UPSTREAM" ] || ! git merge-base --is-ancestor "$parent" "$UPSTREAM" 2>/dev/null; then
+                real=yes
+            fi
+        done
+        [ -n "$real" ] && echo "$merge"
+    done
+}
+
+MERGES=$(real_merges)
+[ -z "$MERGES" ] && exit 0
+keeps_merges && exit 0
+
+BRANCH_NAME="$2"
+[ -z "$BRANCH_NAME" ] && BRANCH_NAME=$(git symbolic-ref --short -q HEAD)
+{
+    echo "pre-rebase: refusing to rebase, this would flatten merge commit(s):"
+    for merge in $MERGES; do
+        echo "    $(git log -1 --pretty='%h %s' "$merge")"
+    done
+    echo "Keep them with git rebase --rebase-merges (-r), or for git pull / git sync:"
+    echo "    git config branch.${BRANCH_NAME:-<branch>}.rebase merges"
+    echo "Flatten them anyway with GIT_FLATTEN_MERGES=1, or git rebase --no-verify."
+} >&2
+exit 1
