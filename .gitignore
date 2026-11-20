@@ -4,6 +4,8 @@
 /.gdb/init_host_start.gdb
 /.gdb/init_os_end.gdb
 /.gdb/init_os_start.gdb
+/.lldb/init_os_end.lldb
+/.lldb/init_os_start.lldb
 /bin/bsi
 /bin/build-service-interface/node_modules
 /bin/build-service-interface/dist/
