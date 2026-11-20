@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+#
+# Hook dispatcher for use as a global core.hooksPath:
+#
+#     git config --global core.hooksPath ~/dev/nrdp-scripts/.git_hooks
+#
+# Every hook in this directory is a symlink to this script. It runs the shared
+# hook from .git_template/hooks/<name>, if there is one, and then the
+# repository's own .git/hooks/<name>, if there is one -- with core.hooksPath
+# set git would otherwise ignore .git/hooks entirely. A repository hook that is
+# just a symlink to the shared one is not run twice.
+#
+# Stops at the first hook that fails and exits with its status.
+
+HOOK=$(basename "$0")
+
+# Absolute path of $1 with all symlinks resolved.
+resolve() {
+    local file="$1" max=20 link
+    while [ -L "$file" ] && [ "$max" -gt 0 ]; do
+        link=$(readlink "$file")
+        case "$link" in
+            /*) file="$link" ;;
+            *) file="$(dirname "$file")/$link" ;;
+        esac
+        max=$((max - 1))
+    done
+    [ -e "$file" ] || return 1
+    echo "$(cd "$(dirname "$file")" && pwd -P)/$(basename "$file")"
+}
+
+SELF=$(resolve "$0")
+ROOT=$(dirname "$(dirname "$SELF")")
+
+HOOKS=()
+SHARED="$ROOT/.git_template/hooks/$HOOK"
+SHARED_REAL=
+if [ -x "$SHARED" ]; then
+    HOOKS+=("$SHARED")
+    SHARED_REAL=$(resolve "$SHARED")
+fi
+LOCAL_DIR=$(git rev-parse --git-common-dir 2>/dev/null)
+if [ -n "$LOCAL_DIR" ] && [ -x "$LOCAL_DIR/hooks/$HOOK" ] && [ ! -d "$LOCAL_DIR/hooks/$HOOK" ]; then
+    LOCAL_REAL=$(resolve "$LOCAL_DIR/hooks/$HOOK")
+    if [ -n "$LOCAL_REAL" ] && [ "$LOCAL_REAL" != "$SHARED_REAL" ] && [ "$LOCAL_REAL" != "$SELF" ]; then
+        HOOKS+=("$LOCAL_DIR/hooks/$HOOK")
+    fi
+fi
+
+# Hooks that need to know which git command ran them (e.g. pre-rebase looks at
+# its options) can't rely on $PPID when run through this script.
+export GIT_HOOK_PARENT_PID="$PPID"
+
+case "${#HOOKS[@]}" in
+    0) exit 0 ;;
+    1) exec "${HOOKS[0]}" "$@" ;;
+esac
+
+# Both hooks get the same input on stdin.
+STDIN=
+case "$HOOK" in
+    pre-push|pre-receive|post-receive|post-rewrite)
+        STDIN=$(mktemp "${TMPDIR:-/tmp}/git-hook-stdin.XXXXXX") || exit 1
+        trap 'rm -f "$STDIN"' EXIT
+        cat >"$STDIN"
+        ;;
+esac
+
+for hook in "${HOOKS[@]}"; do
+    if [ -n "$STDIN" ]; then
+        "$hook" "$@" <"$STDIN"
+    else
+        "$hook" "$@"
+    fi
+    RC=$?
+    [ "$RC" -ne 0 ] && exit "$RC"
+done
+exit 0
