@@ -13,36 +13,37 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ `uname -s` = "Darwin" ]; then
-    if [ -z "$file" ]; then
-        if [ "$mode" = "copy" ]; then
-            pbcopy
-        else
-            pbpaste
-        fi
-    elif [ "$mode" = "paste" ]; then
-        pbpaste > "$file"
-    elif [ "$mode" = "paste_append" ]; then
-        pbpaste >> "$file"
-    elif [ "$mode" = "copy" ]; then
-        cat "$file" | pbcopy
-    fi
+    copy_cmd=(pbcopy)
+    paste_cmd=(pbpaste)
+elif [ -n "$WAYLAND_DISPLAY" ] && which wl-copy >/dev/null 2>&1 && which wl-paste >/dev/null 2>&1; then
+    copy_cmd=(wl-copy)
+    # -n: don't append a trailing newline (matches xclip/pbpaste behavior)
+    paste_cmd=(wl-paste -n)
 else
-    xclip=`which xclip`
+    xclip=`which xclip 2>/dev/null`
     test -z "$xclip" && xclip="/usr/X11R6/bin/xclip"
     if ! test -x "$xclip"; then
-        echo "No XCLIP!"
+        if [ -n "$WAYLAND_DISPLAY" ]; then
+            echo "No wl-copy/wl-paste (wl-clipboard) or xclip!" >&2
+        else
+            echo "No XCLIP!" >&2
+        fi
         exit 1
     fi
-    if [ -z "$file" ]; then
-        if [ "$mode" = "copy" ]; then
-            "$xclip" -selection clipboard -i
-        else
-            "$xclip" -selection clipboard -o
-        fi
-    elif [ "$mode" = "paste" ]; then
-        "$xclip" -o -selection clipboard > "$file"
-    elif [ "$mode" = "paste_append" ]; then
-        "$xclip" -o -selection clipboard >> "$file"
-    fi
+    copy_cmd=("$xclip" -selection clipboard -i)
+    paste_cmd=("$xclip" -selection clipboard -o)
 fi
 
+if [ -z "$file" ]; then
+    if [ "$mode" = "copy" ]; then
+        "${copy_cmd[@]}"
+    else
+        "${paste_cmd[@]}"
+    fi
+elif [ "$mode" = "paste" ]; then
+    "${paste_cmd[@]}" > "$file"
+elif [ "$mode" = "paste_append" ]; then
+    "${paste_cmd[@]}" >> "$file"
+elif [ "$mode" = "copy" ]; then
+    "${copy_cmd[@]}" < "$file"
+fi
