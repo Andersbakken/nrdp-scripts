@@ -4,6 +4,32 @@ GIT_TRACKING=
 which git-tracking >/dev/null 2>&1 && GIT_TRACKING=`git-tracking`
 MAX=`git config sync.summary-max 2>/dev/null`
 [ -z "$GIT_SYNC_SUMMARY" ] && which git-changes >/dev/null 2>&1 && GIT_SYNC_SUMMARY="git changes --no-pager --no-ignores --max=$MAX "
+
+# Run a command that needs a clean tree (git p4 sync, git svn rebase),
+# stashing tracked changes around it the way git pull --autostash does.
+function with_autostash
+{
+    local STASHED=
+    local RC=0
+    if [ -n "`git status -s -uno 2>/dev/null`" ]; then
+        git stash push -q -m "git-sync autostash" || return 1
+        STASHED=`git rev-parse -q --verify refs/stash`
+        echo "Created autostash: `git rev-parse --short $STASHED`"
+    fi
+    "$@" || RC=1
+    if [ -n "$STASHED" ]; then
+        if [ -d "$GITDIR/rebase-merge" ] || [ -d "$GITDIR/rebase-apply" ]; then
+            echo "Rebase in progress; your changes are saved in the stash. Run 'git stash pop' once it is done."
+        elif git stash pop -q; then
+            echo "Applied autostash."
+        else
+            echo "Applying autostash resulted in conflicts; your changes are safe in the stash."
+            RC=1
+        fi
+    fi
+    return $RC
+}
+
 function syncdir
 {
     cd "$1"
@@ -29,18 +55,8 @@ function syncdir
     fi
 
     cd "$ROOTDIR"
-    STASHED=
-    local PULLARGS=
     local USE_OPERATION=$(git config sync.operation 2>/dev/null)
     [ "$USE_OPERATION" = "true" ] && git operation save --pending
-    if [ -n "$AUTOSTASH" ] && [ -n "`git status -s -uno 2>/dev/null`" ]; then
-        if [ "$AUTOSTASH" = "pull" ]; then
-            PULLARGS="--autostash"
-        else
-            STASHED="$(git ignore-commit marker sync-autostash 2>/dev/null)git-sync"
-            git commit -a -m "${STASHED}" --allow-empty
-        fi
-    fi
 
     if [ -n "$CHECK" ]; then
         LOCAL_SHA=`git rev-parse HEAD`
@@ -59,11 +75,11 @@ function syncdir
             echo "$ROOTDIR: up to date [$CHECK]"
         fi
     elif [ -d "$GITDIR/refs/remotes/p4" ]; then
-        git p4 sync
+        with_autostash git p4 sync || RC=1
     elif git config -l | grep "^svn-remote" --quiet; then
-        git svn update
+        with_autostash git svn rebase || RC=1
     else
-        git pull $PULLARGS
+        git pull --autostash
         if [ -n "$GIT_TRACKING" ]; then
             SYNC_SUMMARY_END="${GIT_TRACKING}"
             if [ -z "$SYNC_SUMMARY_END" ]; then
@@ -89,11 +105,6 @@ function syncdir
         git submodule update --init
     fi
 
-    if [ ! -f "$GITDIR/REBASE_HEAD" ]; then
-        if [ -n "$STASHED" ] && [ "$(git show --pretty=format:%s --no-patch)" = "$STASHED" ]; then
-            git reset HEAD~
-        fi
-    fi
     [ "$USE_OPERATION" = "true" ] && git operation pop --pending
 
     [ -n "$GIT_SYNC_SUMMARY" ] && $GIT_SYNC_SUMMARY ${SYNC_SUMMARY_START}..${SYNC_SUMMARY_END} 2>/dev/null
@@ -102,13 +113,6 @@ function syncdir
 
 IDX=0
 CHECK=
-AUTOSTASH=`git config sync.autoStash`
-if [ "$AUTOSTASH" = "pull" ]; then
-    VERSION=`git --version | cut -d' ' -f3`
-    if [ `echo $VERSION | awk -F. '{print $1}'` -eq 2 ] && [ `echo $VERSION | awk -F. '{print $2}'` -lt 9 ]; then
-        AUTOSTASH=1
-    fi
-fi
 [ "$(git config sync.autosquash)" = "true" ] && AUTOSQUASH=1
 
 while [ -n "$1" ]; do
@@ -122,23 +126,14 @@ while [ -n "$1" ]; do
         --no-log)
             GIT_SYNC_SUMMARY=""
             ;;
-        --autostash-pull)
-            AUTOSTASH=pull
-            ;;
-        -a=*|--autostash=*)
-            AUTOSTASH=`echo $1 | sed -e 's,^[^=]*=,,'`
-            ;;
         --no-color)
             [ -n "$GIT_SYNC_SUMMARY" ] && GIT_SYNC_SUMMARY="$GIT_SYNC_SUMMARY --no-color"
-            ;;
-        --autostash|-a)
-            AUTOSTASH=1
             ;;
         --autosquash)
             AUTOSQUASH=1
             ;;
-        --no-autostash)
-            AUTOSTASH=
+        -a|-a=*|--autostash|--autostash=*|--autostash-pull|--no-autostash)
+            # Obsolete: git pull always uses --autostash now. Accepted for compatibility.
             ;;
         *)
             if [ -d "$1" ]; then
