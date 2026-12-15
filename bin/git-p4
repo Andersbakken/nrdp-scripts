@@ -2229,7 +2229,7 @@ class P4Rebase(Command):
                 optparse.make_option("--stash", dest="stash", action="store_true"),
         ]
         self.description = ("Rebases the current work (branch) against p4 depot.")
-        self.stash = gitConfig("git-p4.autostash")
+        self.stash = gitConfig("git-p4.autoStash")
         self.verbose = False
         self.sync = False
 

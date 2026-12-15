@@ -244,7 +244,7 @@ else
     if [ "$OPERATION" = "0" ] || [ "$OPERATION" = "false" ]; then
         OPERATION=
     fi
-    [ "`git config submit.autostash`" != "false" ] && AUTOSTASH="yes"
+    [ "`git config submit.autoStash`" != "false" ] && AUTOSTASH="yes"
     RESET_DEFAULT=`git config submit.reset`
     if [ "$RESET_DEFAULT" = "false" ] || [ "$RESET_DEFAULT" = "0" ]; then
         NO_RESET=yes

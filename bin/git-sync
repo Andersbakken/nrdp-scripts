@@ -102,7 +102,7 @@ function syncdir
 
 IDX=0
 CHECK=
-AUTOSTASH=`git config sync.autostash`
+AUTOSTASH=`git config sync.autoStash`
 if [ "$AUTOSTASH" = "pull" ]; then
     VERSION=`git --version | cut -d' ' -f3`
     if [ `echo $VERSION | awk -F. '{print $1}'` -eq 2 ] && [ `echo $VERSION | awk -F. '{print $2}'` -lt 9 ]; then
