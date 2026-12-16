@@ -459,14 +459,35 @@ sub isRootBuild {
 sub findRoot_internal {
     my ($path, $exact) = @_;
     my $result;
+    my @keys = sort keys(%roots);
+    foreach(@keys) {
+        my $root = $roots{$_};
+        if($root->{path} eq $path) {
+            return $root;
+        }
+    }
+
+    my $original_path = $path;
     $path = resolveLinks($path);
-    foreach(keys(%roots)) {
+    my $result_length = -1;
+    my $result_alias_length = -1;
+    foreach(@keys) {
         my $root = $roots{$_};
         my $root_path = resolveLinks($root->{path});
+        my $alias_length = 0;
+        if($original_path =~ /^\Q$root->{path}\E\//) {
+            $alias_length = length($root->{path});
+        }
         if($exact) {
-            return $root if($root_path eq $path);
-        } elsif($path =~ /^$root_path/ && (length($root_path) > length($result->{path}))) {
+            if($root_path eq $path) {
+                return $root;
+            }
+        } elsif($path =~ /^$root_path/ &&
+                (length($root_path) > $result_length ||
+                 (length($root_path) == $result_length && $alias_length > $result_alias_length))) {
             $result = $root;
+            $result_length = length($root_path);
+            $result_alias_length = $alias_length;
         }
     }
     return $result;
