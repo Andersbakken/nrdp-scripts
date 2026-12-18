@@ -1050,6 +1050,12 @@ if($display_only eq "default") { #display the currently mapped default
             @choices = @related_choices if($#related_choices != -1);
         }
     }
+    if($#matches == -1 && $read_devdir_list != 2 && $default_dir && @choices > 1) {
+        my @default_aliases = grep { isPathSame($_, $default_dir) } @choices;
+        if(@default_aliases == @choices) {
+            @choices = ($default_dir);
+        }
+    }
     $rest_dir = getRestDir($root_dir) if(!defined($rest_dir) && $detect_rest && $root_dir);
     {
         my %seen;
