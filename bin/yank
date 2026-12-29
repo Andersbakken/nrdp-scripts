@@ -7,6 +7,7 @@ while [ "$#" -gt 0 ]; do
   --append|-a) mode=paste_append ;;
   --copy|-c) mode=copy ;;
   -) mode=copy ;;
+  --help|-h) echo "Usage: yank [--copy|-c] [--append|-a] [file]" >&2; exit 1 ;;
   *) file="$1"
   esac
   shift
